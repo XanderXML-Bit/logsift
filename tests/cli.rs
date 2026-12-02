@@ -168,6 +168,102 @@ fn reads_multi_member_gzip_from_file_and_stdin() {
 }
 
 #[test]
+fn streamed_input_summary_preserves_records_across_boundaries() {
+    let directory = tempdir().unwrap();
+    let plain = directory.path().join("plain.log");
+    let compressed = directory.path().join("members.gz");
+    let rotations = directory.path().join("rotations");
+    fs::create_dir(&rotations).unwrap();
+
+    let first = r#"{"level":30,"msg":"first"}"#;
+    let warning = r#"{"level":40,"msg":"recovered"}"#;
+    let last = r#"{"level":50,"msg":"last"}"#;
+    let rest = format!("not JSON\n{warning}\n{last}");
+    let stream = format!("{first}\n{rest}");
+    fs::write(&plain, &stream).unwrap();
+
+    // A gzip member can end inside a JSON key without ending the line.
+    let split = stream.find(warning).unwrap() + 4;
+    let (left, right) = stream.as_bytes().split_at(split);
+    let members = [gzip_member(left), gzip_member(right)].concat();
+    fs::write(&compressed, members).unwrap();
+
+    // File EOF ends the first record in place of the plain stream's newline.
+    fs::write(rotations.join("01.log.gz"), gzip_member(first.as_bytes())).unwrap();
+    fs::write(rotations.join("02.log"), &rest).unwrap();
+
+    let expected = serde_json::json!({
+        "total_records": 3, "unparsed_lines": 1,
+        "levels": {"trace": 0, "debug": 0, "info": 1, "warn": 1, "error": 1, "fatal": 0},
+        "groups": {"<unknown>": 3}, "top_templates": [],
+        "first_timestamp": null, "last_timestamp": null, "busiest_warn_minute": null
+    });
+    for path in [plain, compressed, rotations] {
+        let result = command()
+            .args(["summary", "--format", "json", "--top", "0"])
+            .arg(&path)
+            .assert()
+            .code(0)
+            .stderr("");
+        let stdout = &result.get_output().stdout;
+        let actual: serde_json::Value = serde_json::from_slice(stdout).unwrap();
+        assert_eq!(actual, expected, "{}", path.display());
+    }
+}
+
+#[test]
+fn streamed_input_summary_rejects_a_truncated_second_member() {
+    let directory = tempdir().unwrap();
+    let mut second = gzip_member(b"{\"level\":40,\"msg\":\"second\"}\n");
+    second.pop().unwrap(); // Remove one byte from the gzip trailer.
+    let first = gzip_member(b"{\"level\":30,\"msg\":\"first\"}\n");
+    fs::write(directory.path().join("broken.gz"), [first, second].concat()).unwrap();
+    command()
+        .current_dir(directory.path())
+        .args(["summary", "broken.gz"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::starts_with(
+            "logsift: read broken.gz: decode gzip: ",
+        ));
+}
+
+#[test]
+fn streamed_input_filter_stops_before_a_corrupt_rotation() {
+    let directory = tempdir().unwrap();
+    fs::write(directory.path().join("later.gz"), [0x1f, 0x8b]).unwrap();
+    let record = b"{\"level\":30,\"msg\":\"first\"}\n";
+    let args = ["filter", "-", "later.gz"];
+    // An open pipe reaches the later file after emitting the first record.
+    command()
+        .current_dir(directory.path())
+        .args(args)
+        .write_stdin(record.as_slice())
+        .assert()
+        .code(1)
+        .stdout(record.as_slice())
+        .stderr(predicate::str::starts_with(
+            "logsift: read later.gz: decode gzip: ",
+        ));
+
+    let mut child = ProcessCommand::new(binary())
+        .current_dir(directory.path())
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Close the reader before supplying input so the first write hits the broken pipe.
+    drop(child.stdout.take().unwrap());
+    child.stdin.take().unwrap().write_all(record).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
 fn json_output_is_newline_terminated() {
     let mut command = command();
     command.args(["bursts", "--format", "json", "--threshold", "10", fixture()]);
