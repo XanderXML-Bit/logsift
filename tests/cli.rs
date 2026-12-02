@@ -41,6 +41,121 @@ fn summary_reports_counts_and_json_schema() {
     );
 }
 
+fn split_summary(format: &str, input: impl Into<Vec<u8>>) -> Vec<u8> {
+    command()
+        .args([
+            "summary",
+            "--group-contract",
+            "split-v2",
+            "--format",
+            format,
+        ])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone()
+}
+
+#[test]
+fn split_summary_partitions_both_arrival_orders() {
+    let numbered = (0..9_998).map(|n| format!("g{n:04}")).collect::<Vec<_>>();
+    let names = ["<other>", "<other>", "~<other>"]
+        .into_iter()
+        .chain(numbered.iter().map(String::as_str))
+        .chain(["x", "x", "y"]);
+    let forward = names.collect::<Vec<_>>();
+    for (mut names, reversed) in [
+        (forward.clone(), false),
+        (forward.into_iter().rev().collect(), true),
+    ] {
+        names.push("g0000");
+        let input: String = names
+            .iter()
+            .map(|name| {
+                format!(
+                    "{}\n",
+                    serde_json::json!({"level": 30, "msg": "same", "component": name})
+                )
+            })
+            .collect();
+        let output = split_summary("json", input);
+        let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let groups = report["groups"].as_object().unwrap();
+        assert_eq!(report["group_contract"], "split-v2");
+        assert_eq!(report["total_records"], 10_005);
+        assert_eq!(groups.len(), 10_000);
+        assert_eq!(groups["g0000"], 2);
+        for group in &numbered[1..] {
+            assert_eq!(groups[group], 1, "{group}");
+        }
+        let (literal_other, other_names) = if reversed {
+            assert!(!groups.contains_key("<other>"));
+            assert!(!groups.contains_key("~<other>"));
+            assert_eq!(groups["x"], 2);
+            assert_eq!(groups["y"], 1);
+            (2, 1)
+        } else {
+            assert_eq!(groups["<other>"], 2);
+            assert_eq!(groups["~<other>"], 1);
+            assert!(!groups.contains_key("x"));
+            assert!(!groups.contains_key("y"));
+            (0, 3)
+        };
+        assert_eq!(
+            report["group_overflow"],
+            serde_json::json!({"literal_other": literal_other, "other_names": other_names})
+        );
+        assert_eq!(
+            groups.values().map(|n| n.as_u64().unwrap()).sum::<u64>() + literal_other + other_names,
+            report["total_records"].as_u64().unwrap()
+        );
+    }
+}
+
+#[test]
+fn split_summary_emits_both_zero_counters_for_empty_input() {
+    let output = split_summary("json", "");
+    let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(report["group_contract"], "split-v2");
+    assert_eq!(report["total_records"], 0);
+    assert_eq!(report["groups"], serde_json::json!({}));
+    assert_eq!(
+        report["group_overflow"],
+        serde_json::json!({"literal_other": 0, "other_names": 0})
+    );
+    assert!(output.starts_with(b"{\n  "));
+    assert!(output.ends_with(b"\n}\n"));
+}
+
+#[test]
+fn split_summary_preserves_fallback_truncation_and_text_escaping() {
+    let prefix = format!("{}é", "a".repeat(508));
+    let input = format!(
+        "{{\"level\":30,\"msg\":\"same\",\"component\":\"{prefix}012\"}}\n\
+         {{\"level\":30,\"msg\":\"same\",\"name\":\"{prefix}345\"}}\n\
+         {{\"level\":30,\"msg\":\"same\",\"name\":\"<other>\"}}\n\
+         {{\"level\":30,\"msg\":\"same\",\"name\":\"a\\u001bb\"}}\n\
+         malformed\n"
+    );
+    let short = format!("{}…", "a".repeat(508));
+    let report: serde_json::Value =
+        serde_json::from_slice(&split_summary("json", input.clone())).unwrap();
+    assert_eq!(report["total_records"], 4);
+    assert_eq!(report["unparsed_lines"], 1);
+    assert_eq!(
+        report["groups"],
+        serde_json::json!({(short.clone()): 2, "<other>": 1, "a\u{1b}b": 1})
+    );
+    let text = String::from_utf8(split_summary("text", input)).unwrap();
+    assert!(text.starts_with("Group contract: split-v2\n"));
+    assert!(text.contains(&format!(
+        "\nGroups\n  {:<24} {:>8}\n  {:<24} {:>8}\n  {short} {:>8}\n\nOverflow records\n  literal <other>: 0\n  other group names: 0\n\nTop templates\n",
+        "<other>", 1, "a\\u{1b}b", 1, 2
+    )));
+}
+
 #[test]
 fn filter_preserves_original_line_bytes() {
     let expected = fs::read_to_string(fixture())

@@ -4,7 +4,7 @@ use logsift::{
     Record,
     input::{self, InputLine, LineControl},
     level::Level,
-    report::{Bursts, MAX_TEMPLATES_PER_BUCKET, Summary},
+    report::{Bursts, GroupOverflow, MAX_TEMPLATES_PER_BUCKET, SplitSummaryReport, Summary},
     time::{parse_duration, parse_time_bound},
     write_output,
 };
@@ -39,6 +39,11 @@ enum Format {
     Json,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum GroupContract {
+    SplitV2,
+}
+
 #[derive(Args)]
 struct Shared {
     /// Output style. Filter deliberately accepts text only.
@@ -62,6 +67,9 @@ struct SummaryArgs {
     /// Number of message templates to show.
     #[arg(long, default_value_t = 10)]
     top: usize,
+    /// Separate unretained literal <other> records from other overflow records.
+    #[arg(long, value_enum)]
+    group_contract: Option<GroupContract>,
 }
 
 #[derive(Args)]
@@ -162,10 +170,23 @@ fn summary(args: SummaryArgs) -> Result<Run> {
         }
         Ok(LineControl::Continue)
     })?;
-    let report = summary.finish(args.top)?;
-    let output = match args.shared.format {
-        Format::Json => json_output(&report)?,
-        Format::Text => summary_text(&report).into_bytes(),
+    let output = match args.group_contract {
+        None => {
+            let report = summary.finish(args.top)?;
+            match args.shared.format {
+                Format::Json => json_output(&report)?,
+                Format::Text => summary_text(&report, None).into_bytes(),
+            }
+        }
+        Some(GroupContract::SplitV2) => {
+            let report = summary.finish_split(args.top)?;
+            match args.shared.format {
+                Format::Json => json_output(&report)?,
+                Format::Text => {
+                    summary_text(&report.summary, Some(&report.group_overflow)).into_bytes()
+                }
+            }
+        }
     };
     let broken_pipe = !write_output(io::stdout().lock(), &output)?;
     Ok(Run {
@@ -317,7 +338,10 @@ fn matches_filter(
     true
 }
 
-fn summary_text(report: &logsift::report::SummaryReport) -> String {
+fn summary_text(
+    report: &logsift::report::SummaryReport,
+    overflow: Option<&GroupOverflow>,
+) -> String {
     let mut output = format!(
         "Records: {}  Unparsed: {}\nTime range: {} .. {}\n\nLevels\n",
         report.total_records,
@@ -325,6 +349,12 @@ fn summary_text(report: &logsift::report::SummaryReport) -> String {
         report.first_timestamp.as_deref().unwrap_or("-"),
         report.last_timestamp.as_deref().unwrap_or("-")
     );
+    if overflow.is_some() {
+        output.insert_str(
+            0,
+            &format!("Group contract: {}\n", SplitSummaryReport::CONTRACT),
+        );
+    }
     for level in Level::ALL {
         let count = report
             .levels
@@ -336,6 +366,12 @@ fn summary_text(report: &logsift::report::SummaryReport) -> String {
     output.push_str("\nGroups\n");
     for (group, count) in &report.groups {
         output.push_str(&format!("  {:<24} {count:>8}\n", escape_text(group)));
+    }
+    if let Some(overflow) = overflow {
+        output.push_str(&format!(
+            "\nOverflow records\n  literal <other>: {}\n  other group names: {}\n",
+            overflow.literal_other, overflow.other_names
+        ));
     }
     output.push_str("\nTop templates\n");
     for item in &report.top_templates {
