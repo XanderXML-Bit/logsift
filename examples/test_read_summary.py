@@ -34,6 +34,22 @@ def saved_summary(names: list[str], *, split: bool) -> dict[str, object]:
     return report
 
 
+def run_reader(report: object) -> subprocess.CompletedProcess[str]:
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "summary.json"
+        path.write_text(json.dumps(report), encoding="utf-8")
+        return subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).with_name("read_summary.py")),
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+
 class ReadSummaryTests(unittest.TestCase):
     def test_v1_forward_twins(self) -> None:
         forward = over_limit_names()
@@ -190,6 +206,42 @@ class ReadSummaryTests(unittest.TestCase):
         self.assertEqual(reply.returncode, 1)
         self.assertEqual(reply.stdout, "")
         self.assertIn("duplicate JSON field 'api'", reply.stderr)
+
+    def test_unknown_overflow_field_fails_at_cli(self) -> None:
+        report = saved_summary(over_limit_names(), split=True)
+        report["group_overflow"] = {"literal_other": 0, "other_names": 7, "note": 0}
+        reply = run_reader(report)
+        self.assertEqual(reply.returncode, 1)
+        self.assertEqual(reply.stdout, "")
+        self.assertIn("group_overflow has unknown fields ['note']", reply.stderr)
+
+    def test_overflow_below_limit_fails_at_cli(self) -> None:
+        report = {
+            "group_contract": "split-v2",
+            "groups": {"api": 2},
+            "group_overflow": {"literal_other": 0, "other_names": 1},
+            "total_records": 3,
+        }
+        reply = run_reader(report)
+        self.assertEqual(reply.returncode, 1)
+        self.assertEqual(reply.stdout, "")
+        self.assertIn(
+            "group_overflow is positive with 1 retained groups (expected 10000)",
+            reply.stderr,
+        )
+
+    def test_late_literal_with_retained_other_fails_at_cli(self) -> None:
+        # Moving two folded records into literal_other keeps the total balanced,
+        # but <other> cannot be both retained and late.
+        report = saved_summary(over_limit_names(), split=True)
+        report["group_overflow"] = {"literal_other": 2, "other_names": 5}
+        reply = run_reader(report)
+        self.assertEqual(reply.returncode, 1)
+        self.assertEqual(reply.stdout, "")
+        self.assertIn(
+            "group_overflow.literal_other is positive while groups retains <other>",
+            reply.stderr,
+        )
 
 
 if __name__ == "__main__":

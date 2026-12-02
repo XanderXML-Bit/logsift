@@ -8,6 +8,7 @@ from typing import TypedDict
 
 GROUP_LIMIT = 10_000
 OTHER = "<other>"
+OVERFLOW_FIELDS = {"literal_other", "other_names"}
 
 
 class GroupCounts(TypedDict):
@@ -42,6 +43,7 @@ def group_counts(report: object) -> GroupCounts:
     )
     marker = count(groups.get(OTHER, 0), 'groups["<other>"]')
 
+    late_literal = folded = 0
     if legacy:
         accounted = named_total
         if len(groups) > GROUP_LIMIT:
@@ -58,6 +60,8 @@ def group_counts(report: object) -> GroupCounts:
             overflow.get("literal_other"), "group_overflow.literal_other"
         )
         other_names = count(overflow.get("other_names"), "group_overflow.other_names")
+        if unknown := sorted(set(overflow) - OVERFLOW_FIELDS):
+            raise ValueError(f"group_overflow has unknown fields {unknown}")
         folded = late_literal + other_names
         literal = marker + late_literal
         accounted = named_total + folded
@@ -67,6 +71,15 @@ def group_counts(report: object) -> GroupCounts:
         raise ValueError(
             f"group accounting: expected {total}, got {accounted} "
             f"(delta {accounted - total:+d})"
+        )
+    if folded and len(groups) != GROUP_LIMIT:
+        raise ValueError(
+            f"group_overflow is positive with {len(groups)} retained groups "
+            f"(expected {GROUP_LIMIT})"
+        )
+    if late_literal and OTHER in groups:
+        raise ValueError(
+            "group_overflow.literal_other is positive while groups retains <other>"
         )
     return {
         "group_contract": "v1" if legacy else "split-v2",
