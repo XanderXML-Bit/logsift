@@ -113,6 +113,91 @@ Busiest warn-or-above minute
   2026-01-15T00:01:00Z  10
 ```
 
+### Read archived group counts
+
+The [saved-summary reader](examples/read_summary.py) needs Python 3.10 or later
+and no third-party packages. It reads saved summary JSON, not log lines or text
+reports. Run this example from the repository root in a scratch checkout.
+
+```sh
+printf '%s\n' '{"total_records":3,"groups":{"<other>":2,"api":1}}' > saved-summary.json
+python3 examples/read_summary.py saved-summary.json
+```
+
+```json
+{"group_contract": "v1", "total_records": 3, "literal_other_range": [2, 2], "overflow_records_range": [0, 0]}
+```
+
+The reader treats an absent `group_contract` as legacy (`v1`). Each range gives
+inclusive lower and upper bounds. Equal endpoints give an exact count.
+In `v1`, a missing `<other>` key means both counts are zero. With fewer than
+10,000 keys, `<other>` counts only records whose group name is literally
+`<other>`. At 10,000 keys, the row can combine literal and overflow records.
+Their counts add up to the row count, but the report cannot tell you the split.
+At 10,001 keys, the row counts only overflow. The report cannot tell you how
+many of those records had the literal name.
+
+### Generate a split summary
+
+Use `logsift summary --group-contract split-v2` to separate literal `<other>`
+records from other overflow records. Check `logsift summary --help` if your
+binary does not recognize the flag. Without the flag, `summary` emits legacy
+output. Keep sending legacy reports to readers that only sum `groups`.
+
+`split-v2` keeps the first 10,000 distinct group names. `groups` contains only
+retained names. `group_overflow.literal_other` counts unretained records named
+`<other>`. `group_overflow.other_names` counts unretained records with any other
+name. Both fields appear even when zero.
+
+1. Put the newly built `logsift` on your `PATH`.
+2. Run the following commands from the repository root in a scratch checkout.
+
+   ```sh
+   printf '%s\n' '{"level":30,"msg":"ready","component":"<other>"}' > split-demo.log
+   logsift summary --group-contract split-v2 --format json --top 0 split-demo.log > split-demo.json
+   python3 examples/read_summary.py split-demo.json
+   logsift summary --group-contract split-v2 --format text --top 0 split-demo.log
+   ```
+
+3. Check these fields in `split-demo.json`.
+
+   ```json
+   {
+     "group_contract": "split-v2",
+     "total_records": 1,
+     "groups": {"<other>": 1},
+     "group_overflow": {"literal_other": 0, "other_names": 0}
+   }
+   ```
+
+4. Compare the reader output with this expected result.
+
+   ```json
+   {"group_contract": "split-v2", "total_records": 1, "literal_other_range": [1, 1], "overflow_records_range": [0, 0]}
+   ```
+
+5. Check that the text output identifies `split-v2` and separates overflow
+   records from the named `Groups` rows.
+
+   ```text
+   Overflow records
+     literal <other>: 0
+     other group names: 0
+   ```
+
+For `split-v2`, add both overflow counts to the sum of `groups` to get
+`total_records`. For the exact literal count, add `group_overflow.literal_other`
+to the retained `<other>` count, or zero if that key is absent. Do not add this
+literal count to the total again. The reader rejects unknown tags, invalid
+counts, and totals that do not match the group counts. It exits with status 1
+on rejection. Use JSON for scripts and text for inspection.
+
+Run the reader tests without building `logsift`.
+
+```sh
+python3 -B -m unittest discover -s examples -p 'test_read_summary.py' -v
+```
+
 ### `filter`
 
 `filter` prints the original bytes for records that satisfy every filter. Use
@@ -158,7 +243,7 @@ cargo run --offline --locked -- bursts --threshold 10 tests/fixtures/app.log
 ## Read output and status
 
 `summary` and `bursts` accept `--format json`. They emit one pretty JSON
-document and a final newline. Summary objects contain `total_records`,
+document and a final newline. Legacy summary objects contain `total_records`,
 `unparsed_lines`, `first_timestamp`, `last_timestamp`, `levels`, `groups`,
 `top_templates`, and `busiest_warn_minute`. Burst output wraps results in
 `{ "bursts": [...] }`.
@@ -187,10 +272,11 @@ Logsift accepts at most 1 MiB per raw line, including the final newline.
 `summary` counts longer lines as unparsed. Other commands skip those lines.
 The reader discards excess bytes until the next newline without buffering them.
 
-`summary` retains 10,000 named groups and an `<other>` group. It retains 10,000
-named templates and an `<other>` template. It stores at most 100,000 warning
-minutes. Template text and examples retain at most 512 bytes each. Group names
-retain at most 512 bytes.
+`summary` retains 10,000 named groups. In legacy output, it counts overflow
+under `<other>`, which can share a row with the literal group of that name.
+`summary` retains 10,000 named templates and an `<other>` template. It stores
+at most 100,000 warning minutes. Template text and examples retain at most
+512 bytes each. Group names retain at most 512 bytes.
 
 `bursts` retains at most 100,000 windows. Each window retains 10,000 named
 templates and an `<other>` template. All windows together retain at most
