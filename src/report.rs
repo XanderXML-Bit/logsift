@@ -8,7 +8,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use time::OffsetDateTime;
 
-/// Maximum distinct group names before later groups fold into `<other>`.
+/// Maximum distinct group names retained by a summary.
 pub const MAX_GROUPS: usize = 10_000;
 /// Maximum named templates in a summary or one burst window.
 pub const MAX_TEMPLATES_PER_BUCKET: usize = 10_000;
@@ -86,7 +86,7 @@ impl TemplateStats {
     }
 }
 
-/// The JSON schema emitted by `logsift summary --format json`.
+/// The default JSON summary schema.
 #[derive(Debug, Serialize)]
 pub struct SummaryReport {
     /// Valid bunyan records parsed from input.
@@ -105,6 +105,31 @@ pub struct SummaryReport {
     pub top_templates: Vec<TemplateReport>,
     /// Busiest warn-or-above minute, when timestamped records exist.
     pub busiest_warn_minute: Option<BusyMinute>,
+}
+
+/// The summary schema selected by `--group-contract split-v2`.
+#[derive(Debug, Serialize)]
+pub struct SplitSummaryReport {
+    /// Summary fields, with only retained names in `groups`.
+    #[serde(flatten)]
+    pub summary: SummaryReport,
+    group_contract: &'static str,
+    /// Record counts for names that did not get a slot.
+    pub group_overflow: GroupOverflow,
+}
+
+impl SplitSummaryReport {
+    /// Contract tag in JSON and text.
+    pub const CONTRACT: &'static str = "split-v2";
+}
+
+/// Disjoint record counts for unretained group names.
+#[derive(Debug, Default, Serialize)]
+pub struct GroupOverflow {
+    /// Records whose unretained name is `<other>`.
+    pub literal_other: u64,
+    /// Records with any other unretained name.
+    pub other_names: u64,
 }
 
 /// One busiest warning-minute result.
@@ -131,7 +156,7 @@ pub struct BurstReport {
 
 /// Bounded summary accumulator.
 ///
-/// A summary stores at most [`MAX_GROUPS`] named groups plus `<other>`,
+/// A summary stores at most [`MAX_GROUPS`] named groups and two overflow counts,
 /// [`MAX_TEMPLATES_PER_BUCKET`] named templates plus `<other>`, and
 /// [`MAX_SUMMARY_MINUTES`] warning-minute buckets.
 pub struct Summary {
@@ -141,6 +166,7 @@ pub struct Summary {
     unparsed: u64,
     levels: BTreeMap<String, u64>,
     groups: BTreeMap<String, u64>,
+    group_overflow: GroupOverflow,
     templates: HashMap<String, TemplateStats>,
     first: Option<OffsetDateTime>,
     last: Option<OffsetDateTime>,
@@ -158,6 +184,7 @@ impl Summary {
             unparsed: 0,
             levels: empty_level_counts(),
             groups: BTreeMap::new(),
+            group_overflow: GroupOverflow::default(),
             templates: HashMap::new(),
             first: None,
             last: None,
@@ -181,8 +208,15 @@ impl Summary {
         )?;
 
         let group = limit_text(&record.group(&self.group_by), MAX_GROUP_BYTES);
-        let group_key = folded_group_key(&self.groups, &group);
-        increment(self.groups.entry(group_key).or_default(), "group count")?;
+        if let Some(count) = self.groups.get_mut(&group) {
+            increment(count, "group count")?;
+        } else if self.groups.len() < MAX_GROUPS {
+            self.groups.insert(group, 1);
+        } else if group == OTHER {
+            increment(&mut self.group_overflow.literal_other, "group count")?;
+        } else {
+            increment(&mut self.group_overflow.other_names, "group count")?;
+        }
 
         if let Some(timestamp) = record.timestamp {
             self.first = Some(self.first.map_or(timestamp, |old| old.min(timestamp)));
@@ -211,8 +245,28 @@ impl Summary {
             .add(record)
     }
 
-    /// Finalizes the serializable report, retaining the requested templates.
+    /// Finalizes the default report, merging overflow into `<other>`.
     pub fn finish(self, top: usize) -> Result<SummaryReport> {
+        let SplitSummaryReport {
+            mut summary,
+            group_overflow,
+            ..
+        } = self.finish_split(top)?;
+        let folded = group_overflow
+            .literal_other
+            .checked_add(group_overflow.other_names)
+            .context("group count exceeded u64::MAX")?;
+        if folded != 0 {
+            let count = summary.groups.entry(OTHER.to_owned()).or_default();
+            *count = count
+                .checked_add(folded)
+                .context("group count exceeded u64::MAX")?;
+        }
+        Ok(summary)
+    }
+
+    /// Finalizes a report with separate retained names and overflow counts.
+    pub fn finish_split(self, top: usize) -> Result<SplitSummaryReport> {
         let mut top_templates = reports(&self.templates)?;
         top_templates.truncate(top);
         let busiest_warn_minute = self
@@ -226,7 +280,7 @@ impl Summary {
                 })
             })
             .transpose()?;
-        Ok(SummaryReport {
+        let summary = SummaryReport {
             total_records: self.total,
             unparsed_lines: self.unparsed,
             first_timestamp: self.first.map(format_timestamp).transpose()?,
@@ -235,6 +289,11 @@ impl Summary {
             groups: self.groups,
             top_templates,
             busiest_warn_minute,
+        };
+        Ok(SplitSummaryReport {
+            summary,
+            group_contract: SplitSummaryReport::CONTRACT,
+            group_overflow: self.group_overflow,
         })
     }
 }
@@ -346,14 +405,6 @@ fn validate_template_cap(cap: usize) -> Result<()> {
         bail!("template cap must be between 1 and {MAX_TEMPLATES_PER_BUCKET}, inclusive");
     }
     Ok(())
-}
-
-fn folded_group_key(values: &BTreeMap<String, u64>, candidate: &str) -> String {
-    if values.contains_key(candidate) || values.len() < MAX_GROUPS {
-        candidate.to_owned()
-    } else {
-        OTHER.to_owned()
-    }
 }
 
 fn folded_template_key(
