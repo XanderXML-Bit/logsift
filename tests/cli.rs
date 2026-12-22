@@ -362,20 +362,27 @@ fn streamed_input_filter_stops_before_a_corrupt_rotation() {
             "logsift: read later.gz: decode gzip: ",
         ));
 
-    let mut child = ProcessCommand::new(binary())
-        .current_dir(directory.path())
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // Close the reader before supplying input so the first write hits the broken pipe.
-    drop(child.stdout.take().unwrap());
-    child.stdin.take().unwrap().write_all(record).unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
+    // Give the child a stdout that already refuses writes. Closing a pipe's reader
+    // is not enough: a process that another test is spawning can still hold it.
+    #[cfg(unix)]
+    {
+        use std::{net::Shutdown, os::fd::OwnedFd, os::unix::net::UnixStream};
+
+        let (_reader, writer) = UnixStream::pair().unwrap();
+        writer.shutdown(Shutdown::Write).unwrap();
+        let mut child = ProcessCommand::new(binary())
+            .current_dir(directory.path())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(OwnedFd::from(writer)))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(record).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
 }
 
 #[test]
