@@ -1,0 +1,13 @@
+{ "id":"U0", "level":50,"time":"2026-01-02T12:01:00Z","lane":"fast","component":"slow","region":"east","attempt":2,"msg":"retry later" }
+{"id":"F1","level":40,"time":"2026-01-02T12:00:30Z","lane":"fast","region":"west","attempt":2,"msg":"job retry queued"}
+{"id":"C0","level":40,"time":"2026-01-02T12:00:30Z","lane":"fast","region":"east","attempt":2,"msg":"job ReTrY queued"}
+{"id":"G0","level":40,"time":"2026-01-02T12:00:30Z","lane":"slow","component":"fast","region":"east","attempt":2,"msg":"job retry queued"}
+{"id":"S0","level":40,"time":"2026-01-02T12:00:00Z","lane":"fast","region":"east","attempt":2,"msg":"job retry queued"}
+{"id":"T-","level":40,"time":"2026-01-02T11:59:59.999999999Z","lane":"fast","region":"east","attempt":2,"msg":"job retry queued"}
+{"id":"L0","level":30,"time":"2026-01-02T12:00:30Z","lane":"fast","region":"east","attempt":2,"msg":"job retry queued"}
+{"id":"M0","level":40,"time":"2026-01-02T12:00:30Z","lane":"fast","region":"east","attempt":2,"msg":"job retry queued"}
+{"id":"P0","level":40,"time":"2026-01-02T12:00:30Z","lane":"fast","region":"east","attempt":2,"msg":"job paused","tag":"retry"}
+{"id":"F2","level":40,"time":"2026-01-02T12:00:30Z","lane":"fast","region":"east","attempt":3,"msg":"job retry queued"}
+{"id":"T+","level":40,"time":"2026-01-02T12:01:00.000000001Z","lane":"fast","region":"east","attempt":2,"msg":"job retry queued"}
+{"id":"T?","level":40,"lane":"fast","region":"east","attempt":2,"msg":"job retry queued"}
+{"id":"O0","level":40,"time":"2026-01-02T07:00:00-05:00","lane":"fast","region":"east","attempt":2,"msg":"job r\u0065try queued"}
