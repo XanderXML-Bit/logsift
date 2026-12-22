@@ -29,7 +29,14 @@ pub fn template(message: &str) -> String {
         }
         if is_token_boundary(bytes, index) && bytes[index].is_ascii_digit() {
             let candidate_end = scan_ipv4_candidate(bytes, index);
-            if bytes[index..candidate_end].contains(&b'.') {
+            // One dot is a decimal point, not an address. Leave that run to
+            // the number parser so it can take the unit suffix.
+            if bytes[index..candidate_end]
+                .iter()
+                .filter(|&&byte| byte == b'.')
+                .nth(1)
+                .is_some()
+            {
                 if let Some(end) = ipv4_end(bytes, index, candidate_end) {
                     output.push_str("<ip>");
                     index = end;
@@ -355,6 +362,18 @@ mod tests {
             "took <n> and <n> at <n>"
         );
         assert_eq!(template("at 2026-01-01T13:14:15"), "at <n><n><n>:<n>:<n>");
+    }
+
+    #[test]
+    fn keeps_units_with_unsigned_decimals() {
+        assert_eq!(
+            template("render 3.25ms, +3.25ms and 1.5h30m at 192.0.2.1:443."),
+            "render <n>, <n> and <n> at <ip>."
+        );
+        assert_eq!(
+            template("copied 2.5GiB after 0.5d: 3.25. retry"),
+            "copied <n> after <n>: <n>. retry"
+        );
     }
 
     #[test]
